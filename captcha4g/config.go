@@ -15,13 +15,14 @@
 package captcha4g
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"image/draw"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/golang/freetype"
 	"github.com/golang/freetype/truetype"
@@ -75,8 +76,8 @@ type Options struct {
 }
 
 var (
+	mu            sync.RWMutex
 	prefix        string
-	err           error
 	defSymbols    = "34578acdekpsvxy"
 	gcfg          Options
 	DefaultConfig = Options{
@@ -95,48 +96,30 @@ var (
 )
 
 func Config(cfg Options) error {
-
-	prefix, err = filepath.Abs(filepath.Dir(os.Args[0]))
+	p, err := filepath.Abs(filepath.Dir(os.Args[0]))
 	if err != nil {
-		prefix = "/opt/hcaptcha"
+		p = "/opt/hcaptcha"
 	}
 
-	prefix = filepath.Clean(prefix)
-	if _, err := os.Open(prefix + "/var/fonts"); err != nil {
-		prefix = "./"
+	p = filepath.Clean(p)
+	if _, err := os.Stat(p + "/var/fonts"); err != nil {
+		p = "./"
 	}
 
-	if DataConnector == nil {
-
-		if cfg.DataDir == "" {
-			cfg.DataDir = prefix + "/var/db"
-		}
-
-		if _, err := os.Open(cfg.DataDir); err != nil {
-			return err
-		}
-
-		opts := &storage.Options{
-			DataDirectory: cfg.DataDir,
-		}
-
-		if DataConnector, err = kvrep.NewReplica(opts); err != nil {
-			return err
-		}
+	if cfg.ImageWidth <= 0 {
+		cfg.ImageWidth = DefaultConfig.ImageWidth
+	} else if cfg.ImageWidth < 50 {
+		cfg.ImageWidth = 50
 	}
-
-	if cfg.ImageWidth < 50 {
-		cfg.ImageHeight = 50
-	}
-
 	if cfg.ImageWidth > 500 {
 		cfg.ImageWidth = 500
 	}
 
-	if cfg.ImageHeight < 30 {
+	if cfg.ImageHeight <= 0 {
+		cfg.ImageHeight = DefaultConfig.ImageHeight
+	} else if cfg.ImageHeight < 30 {
 		cfg.ImageHeight = 30
 	}
-
 	if cfg.ImageHeight > 200 {
 		cfg.ImageHeight = 200
 	}
@@ -146,20 +129,34 @@ func Config(cfg Options) error {
 		cfg.Symbols = defSymbols
 	}
 
-	if cfg.LengthMin < 2 {
-		cfg.LengthMin = 2
+	if cfg.LengthMax <= 0 {
+		cfg.LengthMax = DefaultConfig.LengthMax
+	} else if cfg.LengthMax < 2 {
+		cfg.LengthMax = 2
 	}
-
 	if cfg.LengthMax > ns_length_max {
-		cfg.LengthMin = ns_length_max
+		cfg.LengthMax = ns_length_max
 	}
 
-	if cfg.LengthMin > cfg.LengthMax {
+	if cfg.LengthMin <= 0 {
+		cfg.LengthMin = DefaultConfig.LengthMin
+	} else if cfg.LengthMin < 2 {
 		cfg.LengthMin = 2
 	}
+	if cfg.LengthMin > cfg.LengthMax {
+		cfg.LengthMin = cfg.LengthMax
+	}
 
-	for i := len(cfg.ImageColor); i < 4; i++ {
+	if len(cfg.ImageColor) == 0 {
+		cfg.ImageColor = append([]uint8(nil), DefaultConfig.ImageColor...)
+	} else {
+		cfg.ImageColor = append([]uint8(nil), cfg.ImageColor...)
+	}
+	for len(cfg.ImageColor) < 4 {
 		cfg.ImageColor = append(cfg.ImageColor, 255)
+	}
+	if cfg.ImageColor[3] == 0 {
+		cfg.ImageColor[3] = 255
 	}
 
 	if cfg.ImageExpiration < 600000 {
@@ -170,21 +167,53 @@ func Config(cfg Options) error {
 	cfg.font_size = cfg.ImageHeight / 2
 	cfg.font_height = (cfg.ImageHeight * 3) / 4
 	cfg.font_padding = cfg.ImageHeight / 4
+	if cfg.font_padding > cfg.ImageWidth/8 {
+		cfg.font_padding = cfg.ImageWidth / 8
+	}
 
+	fl, err := font_setup(cfg)
+	if err != nil {
+		return err
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if DataConnector == nil {
+		if cfg.DataDir == "" {
+			cfg.DataDir = p + "/var/db"
+		}
+
+		if _, err := os.Stat(cfg.DataDir); err != nil {
+			return err
+		}
+
+		opts := &storage.Options{
+			DataDirectory: cfg.DataDir,
+		}
+
+		dc, err := kvrep.NewReplica(opts)
+		if err != nil {
+			return err
+		}
+		DataConnector = dc
+	}
+
+	prefix = p
 	gcfg = cfg
+	fonts = fl
 
-	return font_setup()
+	return nil
 }
 
-func font_setup() error {
-
+func font_setup(cfg Options) (FontList, error) {
 	var (
 		font *truetype.Font
 		err  error
 	)
 
-	if gcfg.FontPath != "" {
-		if data, err := ioutil.ReadFile(gcfg.FontPath); err == nil {
+	if cfg.FontPath != "" {
+		if data, readErr := os.ReadFile(cfg.FontPath); readErr == nil {
 			font, err = freetype.ParseFont(data)
 		}
 	}
@@ -192,83 +221,81 @@ func font_setup() error {
 	if err != nil || font == nil {
 		font, err = freetype.ParseFont(font_default)
 		if err != nil {
-			return err
+			return FontList{}, err
 		}
 	}
 
-	for _, v := range gcfg.Symbols {
+	fl := FontList{}
 
-		imagefont := image.NewRGBA(image.Rect(0, 0, gcfg.font_height, gcfg.font_height))
-		draw.Draw(imagefont, imagefont.Bounds(), image.Transparent, image.ZP, draw.Src)
+	for _, v := range cfg.Symbols {
+		imagefont := image.NewRGBA(image.Rect(0, 0, cfg.font_height, cfg.font_height))
+		draw.Draw(imagefont, imagefont.Bounds(), image.Transparent, image.Point{}, draw.Src)
 
 		c := freetype.NewContext()
 		c.SetDst(imagefont)
 		c.SetClip(imagefont.Bounds())
 		c.SetSrc(image.NewUniform(color.RGBA{
-			gcfg.ImageColor[0],
-			gcfg.ImageColor[1],
-			gcfg.ImageColor[2],
-			gcfg.ImageColor[3]}))
+			cfg.ImageColor[0],
+			cfg.ImageColor[1],
+			cfg.ImageColor[2],
+			cfg.ImageColor[3],
+		}))
 		c.SetFont(font)
-		c.SetFontSize(float64(gcfg.font_size))
+		c.SetFontSize(float64(cfg.font_size))
 
-		if _, err := c.DrawString(string(v), freetype.Pt(0, gcfg.font_size)); err != nil {
+		if _, err := c.DrawString(string(v), freetype.Pt(0, cfg.font_size)); err != nil {
 			continue
 		}
 
-		r := image.Rect(0, 0, 0, 0)
+		minX, minY := cfg.font_height, cfg.font_height
+		maxX, maxY := -1, -1
 
-		for ix := 0; ix < gcfg.font_height; ix++ {
-
-			for iy := 0; iy < gcfg.font_height; iy++ {
-
+		for ix := 0; ix < cfg.font_height; ix++ {
+			for iy := 0; iy < cfg.font_height; iy++ {
 				if _, _, _, a := imagefont.At(ix, iy).RGBA(); a > 10 {
-
-					if r.Min.X < 1 {
-						r.Min.X, r.Min.Y = ix, iy
-					} else if iy < r.Min.Y {
-						r.Min.Y = iy
+					if ix < minX {
+						minX = ix
 					}
-
-					break
+					if iy < minY {
+						minY = iy
+					}
+					if ix > maxX {
+						maxX = ix
+					}
+					if iy > maxY {
+						maxY = iy
+					}
 				}
 			}
 		}
 
-		for ix := gcfg.font_size; ix > 0; ix-- {
-
-			for iy := gcfg.font_height; iy > 0; iy-- {
-
-				if _, _, _, a := imagefont.At(ix, iy).RGBA(); a > 10 {
-
-					if r.Max.X < 1 {
-						r.Max.X, r.Max.Y = ix, iy
-					} else if iy > r.Max.Y {
-						r.Max.Y = iy
-					}
-
-					break
-				}
-			}
+		if maxX < minX || maxY < minY {
+			continue
 		}
 
-		imagefontdump := image.NewRGBA(image.Rect(0, 0, r.Max.X-r.Min.X, r.Max.Y-r.Min.Y))
+		w := maxX - minX + 1
+		h := maxY - minY + 1
 
-		draw.Draw(imagefontdump, imagefontdump.Bounds(), imagefont, r.Min, draw.Over)
+		imagefontdump := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(imagefontdump, imagefontdump.Bounds(), imagefont, image.Pt(minX, minY), draw.Over)
 
-		fonts.Items = append(fonts.Items, &FontEntry{
+		fl.Items = append(fl.Items, &FontEntry{
 			Symbol: string(v),
-			Width:  r.Max.X - r.Min.X,
-			Height: r.Max.Y - r.Min.Y,
+			Width:  w,
+			Height: h,
 			Image:  imagefontdump,
 		})
 
-		fonts.Length++
+		fl.Length++
 
-		if r.Max.Y-r.Min.Y > fonts.MaxHeight {
-			fonts.MaxHeight = r.Max.Y - r.Min.Y
+		if h > fl.MaxHeight {
+			fl.MaxHeight = h
 		}
 	}
 
-	return nil
+	if fl.Length == 0 {
+		return FontList{}, errors.New("no renderable symbols in font")
+	}
+
+	return fl, nil
 }

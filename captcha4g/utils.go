@@ -15,21 +15,36 @@
 package captcha4g
 
 import (
-	"crypto/md5"
+	crand "crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"io"
-	"math/rand"
-	"runtime"
-	"time"
+	"math"
 )
 
-func init() {
-	rand.Seed(time.Now().UTC().UnixNano())
-	runtime.GOMAXPROCS(runtime.NumCPU())
+func _rand_uint64() uint64 {
+	var b [8]byte
+	_, _ = crand.Read(b[:])
+	return binary.LittleEndian.Uint64(b[:])
+}
+
+func _rand_intn(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	un := uint64(n)
+	limit := math.MaxUint64 - (math.MaxUint64 % un)
+	for {
+		v := _rand_uint64()
+		if v < limit {
+			return int(v % un)
+		}
+	}
 }
 
 func _rand_float(from, to float64) float64 {
-	return (to-from)*rand.Float64() + from
+	f := float64(_rand_uint64()>>11) / (1 << 53)
+	return (to-from)*f + from
 }
 
 func _token_word_key(token string) []byte {
@@ -41,13 +56,8 @@ func _token_image_key(token string) []byte {
 }
 
 func _token_key_filter(token string) []byte {
-
-	if len(token) > 36 {
-		token = token[:36]
-	}
-
-	h := md5.New()
-	io.WriteString(h, token)
-
-	return []byte(hex.EncodeToString(h.Sum(nil)))
+	sum := sha256.Sum256([]byte(token))
+	dst := make([]byte, hex.EncodedLen(len(sum))+1)
+	hex.Encode(dst, sum[:])
+	return dst[:hex.EncodedLen(len(sum))]
 }
